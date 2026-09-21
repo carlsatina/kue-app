@@ -4,88 +4,102 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Kue is a badminton session/queue management app with a Vue 3 frontend and Node.js/Express backend. It manages player check-ins, court queues, match tracking, payments, and public-facing share pages.
+Kue is a mobile-first queue and court management app for badminton / pickleball / tennis clubs. Vue 3 frontend, Express + Prisma backend. It manages player check-ins, court queues, match tracking, payments, and public share pages.
 
-## Development Commands
+## Repo layout: this is a superproject
 
-### Backend (port 4000)
+`backend/` and `frontend/` are **git submodules** with their own remotes (`kue-api`, `kue-frontend`). This shapes every commit:
+
+- Commit inside the submodule first, then `git add backend frontend` in the parent to move the pointer.
+- **Push submodules before the parent**, or the parent's pointers won't resolve for anyone else.
+- `git status` in the parent shows only ` M backend` — it won't show which files changed. Check inside.
+- There is no root `package.json`; run `npm install` in each submodule.
+
+## Commands
+
 ```bash
+# Backend (port 4000)
 cd backend
-npm run dev              # Start dev server
-npx prisma migrate dev   # Run migrations
-npx prisma db seed       # Seed database
-npx prisma generate      # Regenerate Prisma client after schema changes
-npx prisma studio        # Visual DB browser
-```
+npm run dev              # node --watch src/index.js
+npm run prisma:migrate   # prisma migrate dev
+npm run prisma:generate  # after any schema edit
+npm run prisma:seed
+curl localhost:4000/health
 
-### Frontend (port 5173)
-```bash
+# Frontend (port 5173, pinned in vite.config.js)
 cd frontend
-npm run dev              # Start Vite dev server
-npm run build            # Production build
-npm run preview          # Preview production build
+npm run dev
+npm run build            # the main automated check — see Verification
+npm run build:apk        # debug APK; :release needs keystore env vars
+
+# Version (web + Android together, from the repo root)
+./scripts/bump-version.sh minor --dry-run
 ```
 
-### Version bumping
-```bash
-./scripts/bump-version.sh patch           # Bump patch version
-./scripts/bump-version.sh minor           # Bump minor version
-./scripts/bump-version.sh 1.2.3           # Set exact version
-./scripts/bump-version.sh patch --dry-run # Preview changes
-```
+## Verification
 
-## Environment Setup
+**There is no test suite, linter, or typecheck.** Nothing in either `package.json` runs one. In practice that means:
 
-**Backend** (`backend/.env`):
-```
-DATABASE_URL=postgresql://user:password@localhost:5432/kue
-JWT_SECRET=replace_me
-JWT_EXPIRES_IN=7d
-PORT=4000
-CORS_ORIGINS=https://kue.arshii.net,https://localhost,http://localhost,capacitor://localhost
-ADMIN_EMAIL=admin@kue.local
-ADMIN_PASSWORD=password123
-# Optional: RESEND_API_KEY, RESEND_FROM, APP_BASE_URL
-```
+- `cd frontend && npm run build` proves templates parse and imports resolve — nothing about whether a screen renders correctly. UI changes need a browser.
+- Backend logic is best checked by booting the server and driving the real endpoints, or by importing a service in `node --input-type=module -e '...'` and running it against the dev database.
+- When writing throwaway data to verify something, clean it up and confirm the cleanup.
 
-**Frontend** (`frontend/.env`):
-```
-VITE_API_URL=http://localhost:4000/api
-```
+Seeded accounts (`npm run prisma:seed`, idempotent):
+- `admin@kue.local` / `password123` — small demo data, 8 players
+- `scale@kue.local` / `password123` — 140 players, 3 groups (largest 100), a session with 80 players. For checking screens at real club size.
 
 ## Architecture
 
-### Frontend (`frontend/src/`)
-- **`api.js`** — Centralized fetch-based HTTP client. All 70+ API calls go through here. Add new endpoints here before using them in pages.
-- **`router.js`** — Route definitions with a single auth guard that checks `localStorage` for a JWT token. Public routes (`/p/:token`, `/q/:token`, `/board/:id`) bypass auth.
-- **`state/sessionStore.js`** — Shared reactive state for the currently selected session, persisted to `localStorage`.
-- **`pages/`** — One component per page/route. No Vuex/Pinia — state is passed via props or imported from sessionStore.
-- **`utils/`** — Pure utility functions: `seedOrder.js` (tournament seeding), `teamBuilder.js` (team auto-assignment).
+### Workspace is the top-level scope
+
+Everything — sessions, courts, players, teams, groups — belongs to a `Workspace`, not directly to a user. A user has an `activeWorkspaceId` and may be a member of several.
+
+- `requireAuth` resolves the active workspace and sets **`req.workspaceId`**. Every authenticated route is expected to scope its queries by it.
+- Use the helpers in `backend/src/utils/access.js` (`findSessionForUser`, `findGroupForUser`, `findPlayerForUser`, …) rather than ad-hoc unscoped lookups. An unscoped `findUnique` is a cross-tenant leak.
 
 ### Backend (`backend/src/`)
-- **`app.js`** — Express setup: CORS, JSON parsing, route mounting.
-- **`routes/`** — One file per resource domain. All routes require `requireAuth()` middleware except those in `public.js`.
-- **`middleware/auth.js`** — `requireAuth()` validates JWT; `requireRole('admin'|'staff')` checks roles.
-- **`services/email.js`** — Email via Resend API. Handles verification tokens and password reset tokens.
-- **`services/queue.js`** — Business logic for queue operations (separate from HTTP layer).
-- **`lib/prisma.js`** — Prisma client singleton. Import from here, not directly.
 
-### Database (Prisma + PostgreSQL)
-Schema is in `backend/prisma/schema.prisma`. Key relationships:
-- **Session** is the top-level container — courts, players, queue, matches, and payments all belong to a session.
-- **SessionPlayer** tracks a player's state within a session (status, stats). A Player can be in many sessions.
-- **Queue** → **QueueEntryPlayer** links queue entries to players (1 for singles, 2 for doubles).
-- **Match** → **MatchParticipant** tracks which players are on which team in a match.
-- **CourtSession** links courts to sessions and tracks current/next match per court.
-- **ShareLink** (player-scoped) and **SessionShareLink** (session-scoped) generate tokenized public URLs.
+- `app.js` — CORS, JSON, route mounts. All authenticated routes under `/api/*`; unauthenticated ones live **only** in `routes/public.js` under `/api/public/*`.
+- `routes/` — one file per resource domain.
+- `services/` — business logic kept out of the HTTP layer. Several are shared across routes in non-obvious ways:
+  - `joinGate.js` — `admitPlayers()` runs the payment gate and join limits, in one transaction. Both staff bulk-add and public self-registration go through it, so they can't drift.
+  - `matchStart.js` — `startMatchTx(client, …)` takes a Prisma client so callers can pass a transaction.
+  - `queueEvents.js` — append-only lineup audit trail. Logging must never break the action it describes; failures are swallowed.
+- `lib/prisma.js` — client singleton. Import from here.
 
-### Auth Flow
-- JWT stored in `localStorage` as `token`.
-- Frontend sends `Authorization: Bearer <token>` on all authenticated requests.
-- Email verification and password reset use short-lived tokens stored in the User model.
+### Database
 
-### Public Pages
-Routes under `/public/*` and frontend pages `/p/:token`, `/q/:token`, `/board/:id` are unauthenticated. They use share link tokens or session IDs to scope data.
+Schema: `backend/prisma/schema.prisma`. `prisma/migrations/` **is tracked** — pull a branch that adds one and run `npm run prisma:migrate` before starting the backend.
 
-## No Tests
-There is no automated test suite. Testing is manual.
+Relationships worth knowing:
+- `SessionPlayer` is a player's state *within* a session (status, gamesPlayed, lastPlayedAt, checkedInAt). A `Player` can be in many sessions.
+- `Queue` → `QueueEntryPlayer`: an entry is one ready-made side (1 for singles, 2 for doubles). A match is two consecutive entries.
+- `ShareLink` (player-scoped) and `SessionShareLink` (session-scoped) generate tokenised public URLs.
+
+Some columns are dormant by design: `queueMode` / `pairingStrategy` / `lockedTeams` / `teamNo` belonged to a removed open-play mode. They were kept so existing rows aren't rewritten. Don't build on them.
+
+### Frontend (`frontend/src/`)
+
+- `api.js` — the single fetch client; every one of ~95 endpoints goes through it. Add new endpoints here before using them in a page.
+- **Loading is automatic and global.** `api.js` counts in-flight GETs; `App.vue` renders `GameLoadingModal` above every route from that count, with a delay before showing and a debounce before hiding. Pages don't wire up spinners. Two escape hatches:
+  - `withLoadingScope(fn)` — wrap a multi-step load so sequential requests read as one continuous state instead of flickering.
+  - `{ showLoading: false }` — for silent background polls. Pages that use it should show their own freshness line (`utils/freshness.js`) so stale data isn't mistaken for live.
+- `router.js` — one guard checking `localStorage.token`. Public pages are marked `meta: { public: true }`; `meta.hideHeader` drops the app chrome.
+- `state/` — `sessionStore.js` and `workspaceStore.js` hold the selected session/workspace in `localStorage`. No Vuex or Pinia; anything affecting that context must update the store, not just page-local state.
+- `pages/Dashboard.vue` picks between `DashboardDesktop.vue` and `DashboardMobile.vue`, which share `composables/useDashboard.js`. **A change to the court UI usually has to be made in both templates.**
+- `pages/Players.vue` is by far the largest component (~3k lines) and holds the queue, the Auto Q selection logic, and the group picker.
+
+### Auth
+
+JWT in `localStorage` as `token`, sent as `Authorization: Bearer`. Email verification and password reset use short-lived tokens on the User model, delivered via Resend (`services/email.js`).
+
+## Environment
+
+`backend/.env`: `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `PORT`, `CORS_ORIGINS`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`. Optional: `RESEND_API_KEY`, `RESEND_FROM`, `APP_BASE_URL`, R2 storage keys for payment proof uploads.
+
+`frontend/.env`: `VITE_API_URL` (e.g. `http://localhost:4000/api`).
+
+## Conventions
+
+- Full-width page layouts. Use `.card` only for discrete items (a player card, a match card), never around a whole page section, and never card-in-card. Separate sections with dividers or whitespace.
+- Mobile-first: 16px body, 14px secondary, 13px metadata; layouts must work at phone width.
